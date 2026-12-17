@@ -46,22 +46,22 @@ with tab2:
     uploaded_file = st.file_uploader("上传 CSV 文件", type=["csv"])
 
     if uploaded_file is not None:
-        df = pd.read_csv(uploaded_file)
+        df = pd.read_csv(uploaded_file)#pd为import pandas as pd df为DataFrame（表格对象） read_csv把上传的文件读成一个DataFrame 后续用df来操作这张表
         st.write("预览上传的数据：")
-        st.dataframe(df)
+        st.dataframe(df)#把读出来的表格渲染到网页上 这就是网页上看到的“预览上传的数据”那张表
 
         if st.button("开始批量生成 🚀🚀"):
-            results = []
-            progress_bar = st.progress(0)
-            status_text = st.empty()
+            results = []#准备一个空列表 后面每处理完一个商品，就把 {"product_name": ..., "listing": ...} 塞进去。
+            progress_bar = st.progress(0)#在页面放一个进度条 初始值为0（0%）后面每跑完一个就更新它
+            status_text = st.empty()#放一个“占位文本框”，用来实时显示：正在生成第 1/3 个：宠物自动喂食器用 empty() 是为了原地覆盖刷新，不是刷一行新文字，防止页面被日志刷屏。
 
-            for index, row in df.iterrows():
-                product = row["product_name"]
-                status_text.text(f"正在生成第 {index+1}/{len(df)} 个：{product}")
+            for index, row in df.iterrows():#df.iterrows是Pandas的遍历方法 每次循环返回两个东西：index：行号，从0开始 row：这一行的数据
+                product = row["product_name"]#从当前行里，取出product_name那一列的值
+                status_text.text(f"正在生成第 {index+1}/{len(df)} 个：{product}")#len（df）是总行数
 
                 try:
                     response = requests.post(
-                        "http://127.0.0.1:8000/generate",
+                        "http://127.0.0.1:8000/generate",#把当前商品名发给后端的 /generate 接口。注意：前端不会直接去连 Dify，而是连 FastAPI，由 FastAPI 再去调 Dify。
                         json={"product_name": product}
                     )
                     if response.status_code == 200:
@@ -74,15 +74,15 @@ with tab2:
                 results.append({
                     "product_name": product,
                     "listing": listing_text
-                })
-                progress_bar.progress((index + 1) / len(df))
+                })#把“商品名”和“AI 生成结果（或失败原因）”拼成一条记录，放进总账列表。
+                progress_bar.progress((index + 1) / len(df))#计算百分比
 
             status_text.text("全部生成完毕！🎉")
-            result_df = pd.DataFrame(results)
+            result_df = pd.DataFrame(results)#把刚刚的字典列表重新变成一张表格 表头会自动变成 product_name 和 listing。
             st.write("生成结果预览：")
-            st.dataframe(result_df)
+            st.dataframe(result_df)#把最终结果表展示在网页上
 
-            csv_data = result_df.to_csv(index=False).encode("utf-8-sig")
+            csv_data = result_df.to_csv(index=False).encode("utf-8-sig")#把表格导出成CSV字符串 index=False：不要把 Pandas 默认的行号 0、1、2 写进文件里，否则多一列没用的数字。
             st.download_button(
                 label="📥 下载 CSV 结果",
                 data=csv_data,
@@ -99,50 +99,59 @@ with tab3:
             response = requests.get("http://127.0.0.1:8000/history")
             if response.status_code == 200:
                 data = response.json()
-                history = data.get("history", [])
+                history = data.get("history", [])#从字典里取history列表 取不到的话就给空列表[]兜底，防止程序崩溃
 
                 if not history:
                     st.info("账本还是空的，先去生成一条吧！")
                 else:
                     st.success(f"共查到 {data.get('count', len(history))} 条记录")
-                    history_df = pd.DataFrame(history)
-                    st.dataframe(history_df)
+                    history_df = pd.DataFrame(history)#把列表转化成表格
+                    st.dataframe(history_df)#在网页展示表格
             else:
                 st.error(f"查询失败，状态码：{response.status_code}")
         except Exception as e:
             st.error(f"连接后端失败：{e}")
 
 # ----------------- 4. 流式输出体验 -----------------
+# ----------------- 4. 真实流式输出体验 -----------------
 with tab4:
-    st.subheader("🎬 打字机效果体验")
-    st.write("体验 FastAPI StreamingResponse 的逐词输出效果（先不消耗大模型，纯演示流式管道）。")
+    st.subheader("🎬 真实大模型打字机输出")
+    st.write("调用本地 Dify 工作流，实时流式返回 Listing；完成后自动写入历史记录。")
 
-    stream_prompt = st.text_input(
+    stream_product = st.text_input(
         "输入一个商品名：",
         value="便携式榨汁机",
-        key="stream_prompt"
+        key="stream_product"
     )
 
-    if st.button("开始流式输出 🎬"):
-        try:
-            with requests.post(
-                "http://127.0.0.1:8000/stream_demo",
-                json={"text": stream_prompt},
-                stream=True
-            ) as response:
-                if response.status_code != 200:
-                    st.error(f"流式接口报错：{response.status_code}")
-                else:
-                    response.encoding = "utf-8"
-                    placeholder = st.empty()
-                    full_text = ""
+    if st.button("开始流式生成 🎬"):
+        if not stream_product:
+            st.warning("老板，商品名不能为空！")
+        else:
+            try:
+                with requests.post(
+                    "http://127.0.0.1:8000/generate_stream",
+                    json={"product_name": stream_product},
+                    stream=True
+                ) as response:
+                    if response.status_code != 200:
+                        st.error(f"流式接口报错：{response.status_code}")
+                    else:
+                        response.encoding = "utf-8"
+                        placeholder = st.empty()
+                        full_text = ""
 
-                    # 逐块读取后端吐出来的内容
-                    for chunk in response.iter_content(chunk_size=None, decode_unicode=True):
-                        if chunk:
-                            full_text += chunk
-                            placeholder.markdown(f"### 流式结果：\n{full_text}")
+                        for chunk in response.iter_content(
+                            chunk_size=None,
+                            decode_unicode=True
+                        ):
+                            if chunk:
+                                full_text += chunk
+                                placeholder.markdown(f"### 流式结果：\n{full_text}")
 
-                    st.success("流式输出完成！🎉")
-        except Exception as e:
-            st.error(f"连接后端失败：{e}")
+                        if full_text.strip():
+                            st.success("流式输出完成！🎉 已自动存入历史记录。")
+                        else:
+                            st.warning("没有收到有效内容，请检查 Dify 工作流输出变量名是否为 result。")
+            except Exception as e:
+                st.error(f"连接后端失败：{e}")

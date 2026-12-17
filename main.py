@@ -1,10 +1,14 @@
+import json
 import time
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse#从（fastapi的responses模块）里面，单独请出（StreamingResponses这个类）fastapi.responses是FastAPI专门管理各种响应格式的部门 负责把格式转化为JSONResponses
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel#pydantic用于检查格式
 import requests
 import sqlite3
 from datetime import datetime
+from dotenv import load_dotenv
+load_dotenv()
+DIFY_API_KEY = os.getenv("DIFY_API_KRY")
 
 app = FastAPI(title="跨境电商AI助手API")
 
@@ -67,7 +71,7 @@ class ListingRequest(BaseModel):
 
 
 DIFY_API_URL = "http://localhost/v1/workflows/run"
-DIFY_API_KEY = "app-t0wkB9WbBJTFQx4VsRFC6coc"  # ⚠️ 换成你自己的真实 Key
+DIFY_API_KEY = os.getenv("DIFY_API_KRY")  # ⚠️ 换成你自己的真实 Key
 
 
 @app.post("/generate")
@@ -116,24 +120,159 @@ def get_history():
     # 把每行转成普通字典，方便转 JSON
     history_list = [dict(row) for row in rows]
     return {"status": "success", "count": len(history_list), "history": history_list}
+
 # ================= 4. 流式输出演示接口 =================
 class StreamRequest(BaseModel):
     text: str
 
 @app.post("/stream_demo")
 def stream_demo(req: StreamRequest):
-    def generate_words():
+    def generate_words():#generate_words内部生成器 负责把文本逐词输出
         # 先用模拟文本演示“逐词输出”
         demo_text = (
-            f"Streaming Demo for {req.text}. "
+            f"Streaming Demo for {req.text}. "#req.text是用户输入的词 demo_text是一段模拟文本 把用户输入的词填入req.text的位置
             "This is like ChatGPT typing word by word. "
             "FastAPI StreamingResponse sends chunks continuously."
         )
-        for word in demo_text.split(" "):
-            yield word + " "
-            time.sleep(0.15)  # 停 0.15 秒，模拟大模型思考输出
+        for word in demo_text.split(" "):#按空格把整段话切成一个个单词
+            yield word + " "#yield是生成器 每走到这里就交出一小块 然后暂停 等外面要下一块再继续
+            time.sleep(0.15)  # 停 0.15 秒，模拟大模型思考输出 所以每循环一次 就吐出word+" ",然后暂停0.15秒 再吐下一个词
 
     return StreamingResponse(
         generate_words(),
+        media_type="text/plain; charset=utf-8"
+    )#StreamingResponse 会不断调用这个生成器，拿到一块就立刻通过 HTTP 发给前端，不等全部生成完。text/plain：告诉浏览器/前端，这是纯文本，不是 JSON。 charset=utf-8：明确编码是 UTF-8，中文不会乱码。
+# ================= 5. 真实 Dify 流式生成接口 =================
+@app.post("/generate_stream")
+def generate_listing_stream(req: ListingRequest):
+    """
+    真实流式接口：边接收 Dify 的生成内容，边转发给前端；
+    结束后自动存入 SQLite 历史记录。
+    """
+    headers = {
+        "Authorization": f"Bearer {DIFY_API_KEY}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "inputs": {
+            "product_name": req.product_name
+        },
+        "response_mode": "streaming",   # ⚠️ 关键：从 blocking 改成 streaming
+        "user": "test_user"
+    }
+
+    def generate():
+        full_text = ""
+        sent_any = False
+        think_buffer = ""
+        in_think = False
+
+        try:
+            with requests.post(
+                DIFY_API_URL,
+                headers=headers,
+                json=payload,
+                stream=True,
+                timeout=120
+            ) as response:
+                if response.status_code != 200:
+                    error_text = response.text
+                    yield f"【Dify调用失败】状态码：{response.status_code}，详情：{error_text[:200]}"
+                    return
+
+                # 逐行读取 SSE
+                for line in response.iter_lines(decode_unicode=True):
+                    if not line:
+                        continue
+
+                    # Dify 一般返回 "data: {...}"
+                    if line.startswith("data:"):
+                        data_str = line[5:].strip()
+                    else:
+                        data_str = line.strip()
+
+                    try:
+                        obj = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        # 不是 JSON 的行（比如 ping 注释）就跳过
+                        continue
+
+                    event = obj.get("event")
+
+                    # 模型正在吐字
+                    if event == "text_chunk":
+                        chunk_text = obj.get("data", {}).get("text", "")
+                        if not chunk_text:
+                            continue
+
+                        # 处理 DeepSeek 的 <think> 思考标签：
+                        # 如果遇到 <think> 先暂存，不展示给用户，等 </think> 后再展示
+                        if "<think>" in chunk_text:
+                            in_think = True
+                            think_buffer += chunk_text
+                            if "</think>" in think_buffer:
+                                after_think = think_buffer.split("</think>")[-1]
+                                in_think = False
+                                think_buffer = ""
+                                if after_think:
+                                    full_text += after_think
+                                    sent_any = True
+                                    yield after_think
+                            continue
+
+                        if in_think:
+                            think_buffer += chunk_text
+                            if "</think>" in think_buffer:
+                                after_think = think_buffer.split("</think>")[-1]
+                                in_think = False
+                                think_buffer = ""
+                                if after_think:
+                                    full_text += after_think
+                                    sent_any = True
+                                    yield after_think
+                            continue
+
+                        full_text += chunk_text
+                        sent_any = True
+                        yield chunk_text
+
+                    # 整个工作流结束，拿到最终 outputs
+                    elif event == "workflow_finished":
+                        outputs = obj.get("data", {}).get("outputs", {})
+                        final_result = outputs.get("result", "")
+
+                        if final_result:
+                            if "</think>" in final_result:
+                                final_result = final_result.split("</think>")[-1].strip()
+
+                            # 如果前面没有 text_chunk（比如纯知识库/代码节点），在这里一次性补发
+                            if not sent_any:
+                                full_text = final_result
+                                yield final_result
+                            elif not full_text.strip():
+                                full_text = final_result
+                                yield final_result
+                            else:
+                                # 以最终 outputs 为准做一次校准（防止前面少了尾巴）
+                                full_text = final_result
+
+            # 流结束后入库（清洗一下）
+            final_to_save = full_text
+            if "</think>" in final_to_save:
+                final_to_save = final_to_save.split("</think>")[-1].strip()
+
+            if final_to_save:
+                save_to_db(req.product_name, final_to_save)
+            else:
+                yield "【提示】本次未获取到有效内容，未写入历史记录。"
+
+        except requests.exceptions.RequestException as e:
+            yield f"【连接Dify失败】{str(e)}"
+        except Exception as e:
+            yield f"【流式处理异常】{str(e)}"
+
+    return StreamingResponse(
+        generate(),
         media_type="text/plain; charset=utf-8"
     )
