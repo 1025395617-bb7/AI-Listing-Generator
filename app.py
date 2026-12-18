@@ -5,12 +5,13 @@ import pandas as pd
 st.title("🛍️ 跨境电商 AI Listing 生成器（生产升级版）")
 st.write("支持单次生成、CSV 批量生成、历史记录查询、流式输出体验！")
 
-# 四个标签页
-tab1, tab2, tab3, tab4 = st.tabs([
+# 五个标签页
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "单次生成",
     "批量生成 (CSV)",
     "历史记录",
-    "流式输出体验"
+    "流式输出体验",
+    "成本与性能"
 ])
 
 # ----------------- 1. 单次生成 -----------------
@@ -112,7 +113,7 @@ with tab3:
         except Exception as e:
             st.error(f"连接后端失败：{e}")
 
-# ----------------- 4. 流式输出体验 -----------------
+
 # ----------------- 4. 真实流式输出体验 -----------------
 with tab4:
     st.subheader("🎬 真实大模型打字机输出")
@@ -120,7 +121,7 @@ with tab4:
 
     stream_product = st.text_input(
         "输入一个商品名：",
-        value="便携式榨汁机",
+        value="便携式榨汁机",#value="便携式榨汁机"：默认填好，方便测试。
         key="stream_product"
     )
 
@@ -132,26 +133,47 @@ with tab4:
                 with requests.post(
                     "http://127.0.0.1:8000/generate_stream",
                     json={"product_name": stream_product},
-                    stream=True
-                ) as response:
-                    if response.status_code != 200:
+                    stream=True#stream=True：核心！告诉 requests 不要等全部内容回来，来一块收一块。
+                ) as response:#with ... as response:：用完自动关闭连接。
+                    if response.status_code != 200:#非 200 直接报错。
                         st.error(f"流式接口报错：{response.status_code}")
                     else:
                         response.encoding = "utf-8"
-                        placeholder = st.empty()
-                        full_text = ""
+                        placeholder = st.empty()#放一个可反复覆盖的占位框，实现打字机效果而不是刷屏。
+                        full_text = ""#累积已收到的文本。
 
                         for chunk in response.iter_content(
-                            chunk_size=None,
-                            decode_unicode=True
+                            chunk_size=None,#后端给多少就收多少，不额外攒。
+                            decode_unicode=True#自动把字节解码成字符串。
                         ):
                             if chunk:
-                                full_text += chunk
-                                placeholder.markdown(f"### 流式结果：\n{full_text}")
+                                full_text += chunk#每收到一块就拼到full_text后面
+                                placeholder.markdown(f"### 流式结果：\n{full_text}")#立刻覆盖刷新 placeholder.markdown(...)。
 
-                        if full_text.strip():
+                        if full_text.strip() and "调用失败" not in full_text and "连接Dify失败" not in full_text:#如果最终有内容，提示成功并提醒已经自动存库。
                             st.success("流式输出完成！🎉 已自动存入历史记录。")
-                        else:
+                        elif "调用失败" in full_text or "连接Dify失败" in full_text:
+                            st.error("Dify 调用失败，未写入历史记录。")
+                        else:#如果空内容，提示检查 Dify 输出变量名是不是 result。
                             st.warning("没有收到有效内容，请检查 Dify 工作流输出变量名是否为 result。")
-            except Exception as e:
+            except Exception as e:#网络/后端没启动等异常，被 except 捕获，页面显示错误，程序不崩。
                 st.error(f"连接后端失败：{e}")
+
+
+# ----------------- 5. 成本与性能看板 -----------------
+with tab5:
+    st.subheader("📊 Token 消耗与性能看板")
+
+    if st.button("🔄 刷新统计数据"):
+        try:
+            response = requests.get("http://127.0.0.1:8000/stats")
+            if response.status_code == 200:
+                stats = response.json()
+                col1, col2, col3 = st.columns(3)
+                col1.metric("累计生成次数", stats.get("total_count", 0))
+                col2.metric("累计消耗 Tokens", stats.get("total_tokens", 0))
+                col3.metric("平均耗时 (秒)", stats.get("avg_elapsed", 0))
+            else:
+                st.error(f"查询失败，状态码：{response.status_code}")
+        except Exception as e:
+            st.error(f"连接后端失败：{e}")

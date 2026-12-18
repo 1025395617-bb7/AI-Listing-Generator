@@ -1,14 +1,21 @@
+import os
 import json
 import time
-from fastapi.responses import StreamingResponse#从（fastapi的responses模块）里面，单独请出（StreamingResponses这个类）fastapi.responses是FastAPI专门管理各种响应格式的部门 负责把格式转化为JSONResponses
+from fastapi.responses import StreamingResponse#从（fastapi的responses模块）里面，单独请出（StreamingResponses这个类，普通接口是 return {...}，一次性全发；StreamingResponse 是一边生成一边发，像挤牙膏。）fastapi.responses是FastAPI专门管理各种响应格式的部门 负责把格式转化为JSONResponses
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel#pydantic用于检查格式
 import requests
 import sqlite3
 from datetime import datetime
 from dotenv import load_dotenv
-load_dotenv()
-DIFY_API_KEY = os.getenv("DIFY_API_KRY")
+env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
+load_dotenv(env_path, override=True)#从dotenv这个第三方库里，单独请出load_dotenv函数 dotenv需要提前安装：pip install python-dotenv 作用是读取项目根目录的.env文件 把它里面的KEY=VALUE塞进系统环境变量
+from dotenv import dotenv_values
+#真正执行读取动作执行后，.env 里的 DIFY_API_KEY=xxx 就能被 os.getenv("DIFY_API_KEY") 拿到。⚠️ 前提：.env 必须在 fastapi_demo/ 根目录，和 main.py 平级。
+DIFY_API_KEY = os.getenv("DIFY_API_KEY")
+DIFY_SESSION = requests.Session()
+DIFY_SESSION.trust_env = False  # 强制不走系统代理，直连本地Dify
+
 
 app = FastAPI(title="跨境电商AI助手API")
 
@@ -40,7 +47,15 @@ def init_db():
                        created_at
                        TEXT
                        NOT
-                       NULL
+                       NULL,
+                       total_tokens
+                       INTEGER
+                       DEFAULT
+                       0,
+                       elapsed_time
+                       REAL
+                       DEFAULT
+                       0
                    )
                    """)
     conn.commit()
@@ -48,21 +63,72 @@ def init_db():
 
 
 # 启动时自动建表
-init_db()
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS listing_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_name TEXT NOT NULL,
+            result_text TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            total_tokens INTEGER DEFAULT 0,
+            elapsed_time REAL DEFAULT 0
+        )
+    """)
+    conn.commit()
 
+    # 兼容旧数据库：如果缺列就补上
+    cursor.execute("PRAGMA table_info(listing_history)")#PRAGMA table_info 就是看表格目前有哪些列；缺 total_tokens 就 ALTER TABLE 加上，旧数据自动补 0。
+    cols = [row[1] for row in cursor.fetchall()]
+    if "total_tokens" not in cols:
+        cursor.execute("ALTER TABLE listing_history ADD COLUMN total_tokens INTEGER DEFAULT 0")
+    if "elapsed_time" not in cols:
+        cursor.execute("ALTER TABLE listing_history ADD COLUMN elapsed_time REAL DEFAULT 0")
+    conn.commit()
+    conn.close()
 
-def save_to_db(product_name: str, result_text: str):
-    """把生成的结果写进账本"""
+def save_to_db(product_name: str, result_text: str, total_tokens: int = 0, elapsed_time: float = 0.0):
     conn = sqlite3.connect(DB_PATH)#SQLite3为轻量级数据库 数据的写入和读取靠cursor
     cursor = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    # ⚠️ 用 ? 占位符，防止 SQL 注入，这是安全规范 cursor.execute意思为cursor执行...
     cursor.execute(
-        "INSERT INTO listing_history (product_name, result_text, created_at) VALUES (?, ?, ?)",
-        (product_name, result_text, now)
+        """INSERT INTO listing_history
+           (product_name, result_text, created_at, total_tokens, elapsed_time)
+           VALUES (?, ?, ?, ?, ?)""",
+        (product_name, result_text, now, int(total_tokens or 0), float(elapsed_time or 0))
     )
-    conn.commit()  # 不 commit 等于没保存！commit记下
+    conn.commit()
     conn.close()
+
+#==========================新增“提取指标”的工具小函数===========================
+def extract_metrics(data_obj: dict):
+    """
+    从 Dify 返回的 data 对象里提取 total_tokens 和 elapsed_time。
+    做兼容兜底，取不到就返回 0。
+    """
+    if not isinstance(data_obj, dict):
+        return 0, 0.0
+
+    total_tokens = data_obj.get("total_tokens") or 0
+    elapsed_time = data_obj.get("elapsed_time") or 0
+
+    metadata = data_obj.get("metadata") or {}
+    if isinstance(metadata, dict):
+        total_tokens = total_tokens or metadata.get("total_tokens") or 0
+        elapsed_time = elapsed_time or metadata.get("elapsed_time") or 0
+
+    try:
+        total_tokens = int(total_tokens)
+    except Exception:
+        total_tokens = 0
+
+    try:
+        elapsed_time = float(elapsed_time)
+    except Exception:
+        elapsed_time = 0.0
+
+    return total_tokens, elapsed_time
 
 
 # ================= 2. 接口定义 =================
@@ -71,7 +137,7 @@ class ListingRequest(BaseModel):
 
 
 DIFY_API_URL = "http://localhost/v1/workflows/run"
-DIFY_API_KEY = os.getenv("DIFY_API_KRY")  # ⚠️ 换成你自己的真实 Key
+DIFY_API_KEY = os.getenv("DIFY_API_KEY")  # ⚠️ 换成你自己的真实 Key
 
 
 @app.post("/generate")
@@ -87,7 +153,7 @@ def generate_listing(req: ListingRequest):
     }
 
     try:
-        response = requests.post(DIFY_API_URL, headers=headers, json=payload)
+        response = DIFY_SESSION.post(DIFY_API_URL, headers=headers, json=payload)
         response.raise_for_status()
         data = response.json()
 
@@ -96,7 +162,9 @@ def generate_listing(req: ListingRequest):
             result_text = result_text.split("</think>")[-1].strip()
 
         # ✅ 新增：成功生成后，存进数据库账本！
-        save_to_db(req.product_name, result_text)
+        data_obj = data.get("data", {}) or {}
+        total_tokens, elapsed_time = extract_metrics(data_obj)
+        save_to_db(req.product_name, result_text, total_tokens, elapsed_time)
 
         return {"status": "success", "data": result_text}
 
@@ -113,7 +181,10 @@ def get_history():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row  # 让返回的数据像字典一样好取
     cursor = conn.cursor()
-    cursor.execute("SELECT id, product_name, result_text, created_at FROM listing_history ORDER BY id DESC LIMIT 20")
+    cursor.execute(
+        "SELECT id, product_name, result_text, created_at, total_tokens, elapsed_time "
+        "FROM listing_history ORDER BY id DESC LIMIT 20"
+    )
     rows = cursor.fetchall()
     conn.close()
 
@@ -163,37 +234,38 @@ def generate_listing_stream(req: ListingRequest):
     }
 
     def generate():
-        full_text = ""
-        sent_any = False
-        think_buffer = ""
-        in_think = False
+        metrics = {"total_tokens": 0, "elapsed_time": 0.0}#记录所用token和生成耗费时间
+        full_text = ""#记录目前完整生成的内容，最后用来存数据库。
+        sent_any = False#标记“有没有往前端发过任何文本块”，用于兜底。
+        think_buffer = ""#暂存 DeepSeek 的 <think>...</think> 思考过程。
+        in_think = False#标记当前是不是处在思考标签内部。
 
         try:
-            with requests.post(
-                DIFY_API_URL,
-                headers=headers,
-                json=payload,
-                stream=True,
-                timeout=120
-            ) as response:
+            with DIFY_SESSION.post(
+                    DIFY_API_URL,
+                    headers=headers,
+                    json=payload,
+                    stream=True,
+                    timeout=120
+            ) as response:#with ... as response:上下文管理器，离开代码块自动关闭连接，释放资源。
                 if response.status_code != 200:
                     error_text = response.text
                     yield f"【Dify调用失败】状态码：{response.status_code}，详情：{error_text[:200]}"
                     return
 
                 # 逐行读取 SSE
-                for line in response.iter_lines(decode_unicode=True):
+                for line in response.iter_lines(decode_unicode=True):#把响应按行读取，并自动解码成字符串。Dify 流式返回的是 SSE 格式，一行一行来。
                     if not line:
-                        continue
+                        continue#if not line: continue：空行跳过。
 
                     # Dify 一般返回 "data: {...}"
-                    if line.startswith("data:"):
-                        data_str = line[5:].strip()
+                    if line.startswith("data:"):#SSE 正常长这样：data: {"event": "text_chunk", ...}
+                        data_str = line[5:].strip()#line[5:]：从第 5 个字符开始截取，把 data: 切掉。.strip()：把前后空格、换行去掉。
                     else:
-                        data_str = line.strip()
+                        data_str = line.strip()#不是 data: 开头的（比如注释行、ping）也尝试当 JSON 解析，不行就跳过。
 
                     try:
-                        obj = json.loads(data_str)
+                        obj = json.loads(data_str)#把字符串转成 Python 字典。
                     except json.JSONDecodeError:
                         # 不是 JSON 的行（比如 ping 注释）就跳过
                         continue
@@ -201,78 +273,107 @@ def generate_listing_stream(req: ListingRequest):
                     event = obj.get("event")
 
                     # 模型正在吐字
-                    if event == "text_chunk":
-                        chunk_text = obj.get("data", {}).get("text", "")
+                    if event == "text_chunk":#text_chunk 表示模型正在流式输出文本。
+                        chunk_text = obj.get("data", {}).get("text", "")#chunk_text 是这一小块的文字。
                         if not chunk_text:
                             continue
 
-                        # 处理 DeepSeek 的 <think> 思考标签：
+                        # 处理 DeepSeek 的 <think> 思考标签：如果发现 <think>，进入思考模式，先把内容扣在 think_buffer，不发给前端。
                         # 如果遇到 <think> 先暂存，不展示给用户，等 </think> 后再展示
                         if "<think>" in chunk_text:
                             in_think = True
                             think_buffer += chunk_text
                             if "</think>" in think_buffer:
-                                after_think = think_buffer.split("</think>")[-1]
+                                after_think = think_buffer.split("</think>")[-1]#split("</think>")[-1]：取 </think> 后面的正式回答。
                                 in_think = False
                                 think_buffer = ""
                                 if after_think:
-                                    full_text += after_think
+                                    full_text += after_think#如果有正式回答，追加到 full_text，通过 yield 发给前端。
                                     sent_any = True
                                     yield after_think
                             continue
 
-                        if in_think:
+                        if in_think:#如果当前处于思考模式，继续往缓冲区塞；
                             think_buffer += chunk_text
-                            if "</think>" in think_buffer:
-                                after_think = think_buffer.split("</think>")[-1]
-                                in_think = False
-                                think_buffer = ""
+                            if "</think>" in think_buffer:#一旦缓冲区里出现 </think>，说明思考结束：
+                                after_think = think_buffer.split("</think>")[-1]#split("</think>")[-1]：取 </think> 后面的正式回答。
+                                in_think = False#思考结束
+                                think_buffer = ""#清空缓冲
                                 if after_think:
-                                    full_text += after_think
+                                    full_text += after_think#如果有正式回答，追加到 full_text，
                                     sent_any = True
-                                    yield after_think
+                                    yield after_think#通过 yield 发给前端。
                             continue
 
-                        full_text += chunk_text
+                        full_text += chunk_text#不在思考模式，正常文字直接追加到 full_text，并 yield 出去。
                         sent_any = True
                         yield chunk_text
 
-                    # 整个工作流结束，拿到最终 outputs
+                    # 整个工作流结束，拿到最终 outputs 有些工作流不会发 text_chunk，只在 workflow_finished 的 outputs.result 里给完整结果。
                     elif event == "workflow_finished":
                         outputs = obj.get("data", {}).get("outputs", {})
-                        final_result = outputs.get("result", "")
+                        data_obj = obj.get("data", {}) or {}
+                        metrics["total_tokens"], metrics["elapsed_time"] = extract_metrics(data_obj)
+                        final_result = outputs.get("result", "")#outputs.get("result", "") 要求 Dify 工作流输出节点变量名必须是 result。
 
                         if final_result:
                             if "</think>" in final_result:
                                 final_result = final_result.split("</think>")[-1].strip()
 
                             # 如果前面没有 text_chunk（比如纯知识库/代码节点），在这里一次性补发
-                            if not sent_any:
+                            if not sent_any:#如果前面压根没发过（sent_any=False），这里一次性补发。
                                 full_text = final_result
                                 yield final_result
-                            elif not full_text.strip():
+                            elif not full_text.strip():#如果前面发过但结果为空，也补发。
                                 full_text = final_result
                                 yield final_result
                             else:
-                                # 以最终 outputs 为准做一次校准（防止前面少了尾巴）
+                                # 如果前面发过且有内容，用最终的 outputs.result 做一次校准，确保入库的是完整版。
                                 full_text = final_result
 
             # 流结束后入库（清洗一下）
             final_to_save = full_text
             if "</think>" in final_to_save:
-                final_to_save = final_to_save.split("</think>")[-1].strip()
+                final_to_save = final_to_save.split("</think>")[-1].strip()#流全部读完后，拿 full_text 做最后一次 <think> 清洗。
 
             if final_to_save:
-                save_to_db(req.product_name, final_to_save)
+                save_to_db(
+                    req.product_name,
+                    final_to_save,
+                    metrics["total_tokens"],
+                    metrics["elapsed_time"]
+                )#如果内容非空，调用昨天写好的 save_to_db()，写进 SQLite listing_history 表。
             else:
                 yield "【提示】本次未获取到有效内容，未写入历史记录。"
 
-        except requests.exceptions.RequestException as e:
+        except requests.exceptions.RequestException as e:#网络层错误（Dify 没开、超时、502 等）。
             yield f"【连接Dify失败】{str(e)}"
-        except Exception as e:
+        except Exception as e:#Exception：兜底所有其他错误。
             yield f"【流式处理异常】{str(e)}"
 
     return StreamingResponse(
         generate(),
         media_type="text/plain; charset=utf-8"
     )
+@app.get("/stats")
+def get_stats():
+    """返回累计生成次数、总 Token、平均耗时"""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT
+            COUNT(*) AS total_count,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            COALESCE(AVG(elapsed_time), 0) AS avg_elapsed
+        FROM listing_history
+    """)#COALESCE(..., 0) 是兜底：旧记录没值也算 0，不会返回 null。
+    row = dict(cursor.fetchone())
+    conn.close()
+
+    return {
+        "status": "success",
+        "total_count": row["total_count"],
+        "total_tokens": row["total_tokens"],
+        "avg_elapsed": round(float(row["avg_elapsed"] or 0), 2)
+    }
