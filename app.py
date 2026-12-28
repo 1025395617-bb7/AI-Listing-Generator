@@ -5,13 +5,14 @@ import pandas as pd
 st.title("🛍️ 跨境电商 AI Listing 生成器（生产升级版）")
 st.write("支持单次生成、CSV 批量生成、历史记录查询、流式输出体验！")
 
-# 五个标签页
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+# 六个标签页
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "单次生成",
     "批量生成 (CSV)",
     "历史记录",
     "流式输出体验",
-    "成本与性能"
+    "成本与性能",
+    "知识库问答 (RAG)"
 ])
 
 # ----------------- 1. 单次生成 -----------------
@@ -169,7 +170,7 @@ with tab5:
             response = requests.get("http://127.0.0.1:8000/stats")
             if response.status_code == 200:
                 stats = response.json()
-                col1, col2, col3 = st.columns(3)
+                col1, col2, col3 = st.columns(3)#st.columns(3)：把页面横着分成三列。
                 col1.metric("累计生成次数", stats.get("total_count", 0))
                 col2.metric("累计消耗 Tokens", stats.get("total_tokens", 0))
                 col3.metric("平均耗时 (秒)", stats.get("avg_elapsed", 0))
@@ -177,3 +178,44 @@ with tab5:
                 st.error(f"查询失败，状态码：{response.status_code}")
         except Exception as e:
             st.error(f"连接后端失败：{e}")
+ # ----------------- 6. 知识库问答 (RAG) -----------------
+with tab6:
+    st.subheader("📚 跨境电商知识库问答 (RAG)")
+    st.write("基于真实 Embedding 检索 + 相似度阈值拒答 + 大模型基于资料回答。")
+
+    rag_question = st.text_input(
+        "请输入你的问题：",
+        placeholder="例如：不能打冰块的小家电使用时要注意什么？",
+        key="rag_question"
+    )
+
+    if st.button("开始提问 🤖"):
+        if not rag_question.strip():
+            st.warning("问题不能为空哦！")
+        else:
+            with st.spinner("正在检索知识库并生成回答..."):
+                try:
+                    resp = requests.post(
+                        "http://127.0.0.1:8000/rag/ask",
+                        json={"question": rag_question},
+                        timeout=120
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        answer = data.get("answer", "")
+                        sources = data.get("sources", [])
+
+                        if answer.strip() == "资料中没有提到。":
+                            st.warning(answer)
+                        else:
+                            st.success("回答完成！")
+                            st.markdown(answer)
+
+                        if sources:
+                            st.write("检索到的来源：")
+                            st.dataframe(pd.DataFrame(sources))
+                    else:
+                        st.error(f"后端报错：{resp.status_code}")
+                        st.json(resp.json())
+                except Exception as e:
+                    st.error(f"连接后端失败：{e}")

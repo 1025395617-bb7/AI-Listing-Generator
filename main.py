@@ -13,6 +13,11 @@ load_dotenv(env_path, override=True)#从dotenv这个第三方库里，单独请�
 from dotenv import dotenv_values
 #真正执行读取动作执行后，.env 里的 DIFY_API_KEY=xxx 就能被 os.getenv("DIFY_API_KEY") 拿到。⚠️ 前提：.env 必须在 fastapi_demo/ 根目录，和 main.py 平级。
 DIFY_API_KEY = os.getenv("DIFY_API_KEY")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY")
+
+RAG_SESSION = requests.Session()
+RAG_SESSION.trust_env = False  # 调国内云端API也直连，避免代理干扰
 DIFY_SESSION = requests.Session()
 DIFY_SESSION.trust_env = False  # 强制不走系统代理，直连本地Dify
 
@@ -21,46 +26,6 @@ app = FastAPI(title="跨境电商AI助手API")
 
 # ================= 1. 数据库初始化 =================
 DB_PATH = "history.db"
-
-
-def init_db():
-    # 连接数据库（如果 history.db 不存在，会自动创建）
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()#conn连接 连接cursor这个ai cursor是一款基于VS Code深度定制的AI代码编辑器，将AI能力直接集成到编辑器核心交互中而不是以插件形式存在。
-    # 创建一张表：如果表不存在的话
-    cursor.execute("""
-                   CREATE TABLE IF NOT EXISTS listing_history
-                   (
-                       id
-                       INTEGER
-                       PRIMARY
-                       KEY
-                       AUTOINCREMENT,
-                       product_name
-                       TEXT
-                       NOT
-                       NULL,
-                       result_text
-                       TEXT
-                       NOT
-                       NULL,
-                       created_at
-                       TEXT
-                       NOT
-                       NULL,
-                       total_tokens
-                       INTEGER
-                       DEFAULT
-                       0,
-                       elapsed_time
-                       REAL
-                       DEFAULT
-                       0
-                   )
-                   """)
-    conn.commit()
-    conn.close()
-
 
 # 启动时自动建表
 def init_db():
@@ -75,18 +40,20 @@ def init_db():
             total_tokens INTEGER DEFAULT 0,
             elapsed_time REAL DEFAULT 0
         )
-    """)
+    """)#新增total_tokens INTEGER DEFAULT 0：这次消耗了多少 Token，整数，默认 0。elapsed_time REAL DEFAULT 0：这次生成花了多少秒，浮点数，默认 0。
     conn.commit()
 
     # 兼容旧数据库：如果缺列就补上
     cursor.execute("PRAGMA table_info(listing_history)")#PRAGMA table_info 就是看表格目前有哪些列；缺 total_tokens 就 ALTER TABLE 加上，旧数据自动补 0。
-    cols = [row[1] for row in cursor.fetchall()]
-    if "total_tokens" not in cols:
+    cols = [row[1] for row in cursor.fetchall()]#cols = [row[1] ...]：把列名抽出来放列表里。
+    if "total_tokens" not in cols:#如果缺 total_tokens / elapsed_time，就用 ALTER TABLE ... ADD COLUMN 给旧表补上，旧数据自动填 0。
         cursor.execute("ALTER TABLE listing_history ADD COLUMN total_tokens INTEGER DEFAULT 0")
     if "elapsed_time" not in cols:
         cursor.execute("ALTER TABLE listing_history ADD COLUMN elapsed_time REAL DEFAULT 0")
     conn.commit()
     conn.close()
+
+init_db()
 
 def save_to_db(product_name: str, result_text: str, total_tokens: int = 0, elapsed_time: float = 0.0):
     conn = sqlite3.connect(DB_PATH)#SQLite3为轻量级数据库 数据的写入和读取靠cursor
@@ -95,25 +62,25 @@ def save_to_db(product_name: str, result_text: str, total_tokens: int = 0, elaps
     cursor.execute(
         """INSERT INTO listing_history
            (product_name, result_text, created_at, total_tokens, elapsed_time)
-           VALUES (?, ?, ?, ?, ?)""",
-        (product_name, result_text, now, int(total_tokens or 0), float(elapsed_time or 0))
+           VALUES (?, ?, ?, ?, ?)""",#? 占位符，防止 SQL 注入。
+        (product_name, result_text, now, int(total_tokens or 0), float(elapsed_time or 0))#total_tokens or 0 / elapsed_time or 0：如果传进来是 None，就兜底成 0。
     )
     conn.commit()
     conn.close()
 
 #==========================新增“提取指标”的工具小函数===========================
-def extract_metrics(data_obj: dict):
+def extract_metrics(data_obj: dict):#extract_metrics()：专门提取指标的“工具人”
     """
     从 Dify 返回的 data 对象里提取 total_tokens 和 elapsed_time。
     做兼容兜底，取不到就返回 0。
     """
-    if not isinstance(data_obj, dict):
+    if not isinstance(data_obj, dict):#不同版本 Dify 返回的指标位置可能不一样：有时在 data["data"] 顶层，有时塞在 data["metadata"] 里。这个函数先看顶层data.
         return 0, 0.0
 
     total_tokens = data_obj.get("total_tokens") or 0
     elapsed_time = data_obj.get("elapsed_time") or 0
 
-    metadata = data_obj.get("metadata") or {}
+    metadata = data_obj.get("metadata") or {}#取不到再看 metadata，哪都没有就返回 0。
     if isinstance(metadata, dict):
         total_tokens = total_tokens or metadata.get("total_tokens") or 0
         elapsed_time = elapsed_time or metadata.get("elapsed_time") or 0
@@ -162,9 +129,9 @@ def generate_listing(req: ListingRequest):
             result_text = result_text.split("</think>")[-1].strip()
 
         # ✅ 新增：成功生成后，存进数据库账本！
-        data_obj = data.get("data", {}) or {}
+        data_obj = data.get("data", {}) or {}#data 是 Dify 返回的整体 JSON。data_obj 是里面的 "data" 部分，里面通常有运行指标。
         total_tokens, elapsed_time = extract_metrics(data_obj)
-        save_to_db(req.product_name, result_text, total_tokens, elapsed_time)
+        save_to_db(req.product_name, result_text, total_tokens, elapsed_time)#提取后连同商品名、生成文案一起存库。
 
         return {"status": "success", "data": result_text}
 
@@ -234,7 +201,7 @@ def generate_listing_stream(req: ListingRequest):
     }
 
     def generate():
-        metrics = {"total_tokens": 0, "elapsed_time": 0.0}#记录所用token和生成耗费时间
+        metrics = {"total_tokens": 0, "elapsed_time": 0.0}#记录所用token和生成耗费时间,开头初始化：token和elapsed_time为0。
         full_text = ""#记录目前完整生成的内容，最后用来存数据库。
         sent_any = False#标记“有没有往前端发过任何文本块”，用于兜底。
         think_buffer = ""#暂存 DeepSeek 的 <think>...</think> 思考过程。
@@ -367,7 +334,7 @@ def get_stats():
             COALESCE(SUM(total_tokens), 0) AS total_tokens,
             COALESCE(AVG(elapsed_time), 0) AS avg_elapsed
         FROM listing_history
-    """)#COALESCE(..., 0) 是兜底：旧记录没值也算 0，不会返回 null。
+    """)#COALESCE(..., 0) 是兜底：旧记录没值也算 0，不会返回 null。COUNT(*) AS total_count：一共生成了多少条。SUM(total_tokens)：所有记录的 Token 加起来。SUM(total_tokens)：所有记录的 Token 加起来。COALESCE(..., 0)：如果表里没数据，SUM/AVG 会返回 NULL，这里兜底成 0，避免前端拿到空值。
     row = dict(cursor.fetchone())
     conn.close()
 
@@ -375,5 +342,172 @@ def get_stats():
         "status": "success",
         "total_count": row["total_count"],
         "total_tokens": row["total_tokens"],
-        "avg_elapsed": round(float(row["avg_elapsed"] or 0), 2)
+        "avg_elapsed": round(float(row["avg_elapsed"] or 0), 2)#round(..., 2)：平均耗时保留两位小数。
+    }
+# ================= 6. RAG 知识库问答接口 =================
+import math
+
+RAG_DOCS = [
+    """商品：防水运动蓝牙耳机 Pro
+卖点：IPX7 级防水，游泳可戴；蓝牙 5.3 稳定连接；单次续航 8 小时，配合充电仓 40 小时。
+适用场景：跑步、健身、户外运动。支持 Type-C 快充，10 分钟充电听歌 2 小时。""",
+
+    """商品：便携式榨汁机
+卖点：USB 充电，容量 500ml，6 叶不锈钢刀头；适合香蕉、草莓、芒果等软水果。
+注意：不能打冰块和硬坚果。杯体 BPA-Free，可拆卸清洗。""",
+
+    """商品：宠物自动喂食器
+卖点：6L 大容量，可定时定量出粮；支持语音录音呼唤宠物；双电源供电（插电 + 电池备用）。
+适用：猫狗通用，出差旅行也可保证按时喂食。""",
+
+    """商品：便携式户外露营风扇
+卖点：20000mAh 电池，支持 USB 输出当充电宝；三档风速；带 LED 夜灯。
+适用：露营、钓鱼、停电应急。支持 180 度折叠悬挂。"""
+]
+
+RAG_CHUNKS = []
+RAG_VECTORS = []
+RAG_INITIALIZED = False
+
+
+def get_zhipu_embedding(text: str):
+    url = "https://open.bigmodel.cn/api/paas/v4/embeddings"
+    headers = {
+        "Authorization": f"Bearer {ZHIPU_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {"model": "embedding-2", "input": text}
+    resp = RAG_SESSION.post(url, headers=headers, json=payload, timeout=60)
+    if resp.status_code != 200:
+        raise RuntimeError(f"智谱Embedding失败: {resp.status_code} {resp.text[:200]}")
+    return resp.json()["data"][0]["embedding"]
+
+
+def cosine_sim(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def init_rag_kb():
+    global RAG_CHUNKS, RAG_VECTORS, RAG_INITIALIZED
+    if RAG_INITIALIZED:
+        return
+
+    if not ZHIPU_API_KEY:
+        raise RuntimeError("没读到 ZHIPU_API_KEY，请检查 .env")
+
+    # 上下文增强分块：每一行片段都前置商品标题，防止主语丢失
+    chunks = []
+    for doc in RAG_DOCS:
+        lines = [ln.strip() for ln in doc.strip().splitlines() if ln.strip()]
+        title = lines[0]  # 例如：商品：便携式榨汁机
+        for ln in lines[1:]:
+            chunks.append(f"{title}\n{ln}")
+
+    RAG_CHUNKS = chunks
+    RAG_VECTORS = [get_zhipu_embedding(c) for c in RAG_CHUNKS]
+    RAG_INITIALIZED = True
+
+
+class RagRequest(BaseModel):
+    question: str
+
+
+@app.post("/rag/ask")
+def rag_ask(req: RagRequest):
+    try:
+        init_rag_kb()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"初始化知识库失败: {e}")
+
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="问题不能为空")
+
+    # 1. 问题向量化
+    try:
+        q_vec = get_zhipu_embedding(question)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"问题向量化失败: {e}")
+
+    # 2. 余弦相似度 + 双重阈值过滤
+    scored = [(i, cosine_sim(q_vec, v)) for i, v in enumerate(RAG_VECTORS)]
+    scored.sort(key=lambda x: x[1], reverse=True)
+
+    if not scored:
+        return {"status": "success", "answer": "资料中没有提到。", "sources": []}
+
+    best_score = scored[0][1]
+    min_score = 0.35
+    relative_ratio = 0.88
+
+    if best_score < min_score:
+        return {"status": "success", "answer": "资料中没有提到。", "sources": []}
+
+    cutoff = max(min_score, best_score * relative_ratio)
+    top = [(i, s) for i, s in scored if s >= cutoff][:3]
+
+    if not top:
+        return {"status": "success", "answer": "资料中没有提到。", "sources": []}
+
+    # 3. 拼接上下文
+    context_parts = []
+    sources = []
+    for idx, score in top:
+        context_parts.append(
+            f"[来源 {idx} | 相似度 {score:.4f}]\n{RAG_CHUNKS[idx]}"
+        )
+        sources.append({
+            "source_id": idx,
+            "score": round(float(score), 4),
+            "preview": RAG_CHUNKS[idx][:80].replace("\n", " ")
+        })
+
+    context = "\n\n".join(context_parts)
+
+    prompt = f"""你是一个严谨的电商客服助手。
+请只根据下面提供的商品资料回答用户问题。
+如果资料中没有相关信息，请直接说“资料中没有提到”，不要编造。
+只标注你实际引用到的来源编号，不要罗列所有候选来源，例如：[来源: 2]
+资料片段前已经带有商品标题，请优先结合资料直接回答，不要因为问题口语化就拒答。
+
+【资料】
+{context}
+
+【用户问题】
+{question}
+"""
+
+    # 4. 调 DeepSeek 生成回答（直接用 requests，不依赖 langchain）
+    try:
+        resp = RAG_SESSION.post(
+            "https://api.deepseek.com/chat/completions",
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": "deepseek-chat",
+                "messages": [
+                    {"role": "user", "content": prompt}
+                ],
+                "temperature": 0
+            },
+            timeout=120
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"DeepSeek失败: {resp.status_code} {resp.text[:200]}")
+        data = resp.json()
+        answer = data["choices"][0]["message"]["content"]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"生成回答失败: {e}")
+
+    return {
+        "status": "success",
+        "answer": answer,
+        "sources": sources
     }
