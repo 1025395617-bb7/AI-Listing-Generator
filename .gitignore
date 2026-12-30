@@ -4,4 +4,4 @@ __pycache__/
 .idea/
 *.db
 .env
-
+rag_cache.json

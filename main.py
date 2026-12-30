@@ -16,7 +16,7 @@ DIFY_API_KEY = os.getenv("DIFY_API_KEY")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY")
 
-RAG_SESSION = requests.Session()
+RAG_SESSION = requests.Session()#创建一个“会话对象”。可以把它理解成专门跑 RAG 网络请求的快递员，会复用连接、支持连接池，比每次临时 requests.post 更稳定高效。
 RAG_SESSION.trust_env = False  # 调国内云端API也直连，避免代理干扰
 DIFY_SESSION = requests.Session()
 DIFY_SESSION.trust_env = False  # 强制不走系统代理，直连本地Dify
@@ -345,29 +345,126 @@ def get_stats():
         "avg_elapsed": round(float(row["avg_elapsed"] or 0), 2)#round(..., 2)：平均耗时保留两位小数。
     }
 # ================= 6. RAG 知识库问答接口 =================
-import math
+import math#用 Python 自带数学库算平方根，做余弦相似度要用。
 
-RAG_DOCS = [
-    """商品：防水运动蓝牙耳机 Pro
-卖点：IPX7 级防水，游泳可戴；蓝牙 5.3 稳定连接；单次续航 8 小时，配合充电仓 40 小时。
-适用场景：跑步、健身、户外运动。支持 Type-C 快充，10 分钟充电听歌 2 小时。""",
+RAG_KB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "knowledge")#os.path.join(..., "knowledge")：拼出 fastapi_demo/knowledge。
+RAG_CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rag_cache.json")#RAG_CACHE_PATH：向量缓存 JSON 文件路径，fastapi_demo/rag_cache.json。
 
-    """商品：便携式榨汁机
-卖点：USB 充电，容量 500ml，6 叶不锈钢刀头；适合香蕉、草莓、芒果等软水果。
-注意：不能打冰块和硬坚果。杯体 BPA-Free，可拆卸清洗。""",
+RAG_CHUNKS = []#存切分后的知识片段列表。后面每个元素都是带商品标题的文本块。
+RAG_VECTORS = []#存每个片段对应的 Embedding 向量列表。RAG_VECTORS[i] 就是 RAG_CHUNKS[i] 的向量。
+RAG_INITIALIZED = False#状态判断，一开始是 False，第一次收到问答请求时才去切块、调智谱算向量；算完改成 True，以后直接用缓存，避免每次提问都重复请求 Embedding。
 
-    """商品：宠物自动喂食器
-卖点：6L 大容量，可定时定量出粮；支持语音录音呼唤宠物；双电源供电（插电 + 电池备用）。
-适用：猫狗通用，出差旅行也可保证按时喂食。""",
+def load_rag_docs_from_files():
+    """从 knowledge 目录读取所有 .txt，按空行切成一个个商品段落"""
+    if not os.path.isdir(RAG_KB_DIR):
+        os.makedirs(RAG_KB_DIR, exist_ok=True)#检查knowledge目录是否存在，不存在就创建，exist_ok=True表示已存在也不报错。
 
-    """商品：便携式户外露营风扇
-卖点：20000mAh 电池，支持 USB 输出当充电宝；三档风速；带 LED 夜灯。
-适用：露营、钓鱼、停电应急。支持 180 度折叠悬挂。"""
-]
+    docs = []
+    for filename in sorted(os.listdir(RAG_KB_DIR)):#sorted(os.listdir(RAG_KB_DIR))列出目录下所有文件，并排序，保证读取顺序稳定。
+        if not filename.endswith(".txt"):#只读txt，其他文件跳过
+            continue
 
-RAG_CHUNKS = []
-RAG_VECTORS = []
-RAG_INITIALIZED = False
+        file_path = os.path.join(RAG_KB_DIR, filename)#拼出完整文件路径
+        with open(file_path, "r", encoding="utf-8") as f:#“r”以只读的方式打开 明确utf-8，防止中文乱码。
+            content = f.read().strip()#读全部内容，去掉空白
+
+        if not content:
+            continue#空文件跳过
+
+        blocks = [b.strip() for b in content.split("\n\n") if b.strip()]#按空行切分，每个元素是一个商品段落。[b.strip() for b in ... if b.strip()]去掉每个段落的前后空白，过滤空段。
+        docs.extend(blocks)#把当前文件里的商品段落追加到总列表。
+
+    return docs#返回所有商品段落列表
+
+
+def build_rag_chunks(docs):
+    """
+    上下文增强分块：
+    每个片段第一行是“商品：xxx”，后面是该商品的一行卖点/注意事项。
+    这样检索到“注意：不能打冰块...”时也不会丢失商品名。
+    """
+    chunks = []
+
+    for doc in docs:
+        lines = [ln.strip() for ln in doc.strip().splitlines() if ln.strip()]#把段落拆成一行一行，去掉每行前后空格，过滤空行。
+        if not lines:
+            continue#空段落跳过
+
+        title = lines[0]#第一行是标题。
+        if not title.startswith("商品"):#容错：如果第一行没写“商品”，自动补前缀。
+            title = f"商品：{title}"
+
+        if len(lines) == 1:#如果只有标题一行，就直接作为一个chunk。
+            chunks.append(title)
+        else:
+            for ln in lines[1:]:
+                chunks.append(f"{title}\n{ln}")
+
+    return chunks
+
+
+def init_rag_kb(force_reload: bool = False):
+    """
+    初始化 RAG 知识库：
+    1. 从 knowledge/*.txt 读取文档并切块；
+    2. 如果 rag_cache.json 里缓存了同样 chunks 的向量，就直接读缓存；
+    3. 否则调用智谱 Embedding 计算向量，并写入缓存。
+    """
+    global RAG_CHUNKS, RAG_VECTORS, RAG_INITIALIZED#声明要修改的是全局变量，不是新建局部变量。
+
+    if RAG_INITIALIZED and not force_reload:
+        return#懒加载：已经初始化过、又不是强制重建，就直接返回，不重复花钱。
+
+    if not ZHIPU_API_KEY:
+        raise RuntimeError("没读到 ZHIPU_API_KEY，请检查 .env")
+
+    docs = load_rag_docs_from_files()#从外部knowledge/*.txt读商品段落。
+    chunks = build_rag_chunks(docs)#做上下文增强分块。
+
+    if not chunks:
+        raise RuntimeError("knowledge 目录下没有可用的 txt 知识文档")#如果知识库为空，明错报错
+
+    # 先尝试读取本地缓存
+    if not force_reload and os.path.exists(RAG_CACHE_PATH):#不是强制重建，并且缓存文件存在，才尝试读缓存。
+        try:
+            with open(RAG_CACHE_PATH, "r", encoding="utf-8") as f:
+                cache = json.load(f)#读取json缓存文件
+
+            cache_chunks = cache.get("chunks")
+            cache_vectors = cache.get("vectors")#读取缓存里的片段列表和向量列表。
+
+            if (
+                cache_chunks == chunks#缓存一致性校验：缓存里的片段，和当前txt切出来的片段必须一模一样。
+                and isinstance(cache_vectors, list)
+                and len(cache_vectors) == len(chunks)#向量得是列表，并且数量跟片段数相对应。
+            ):#以上条件皆满足时，往下继续进行。
+                RAG_CHUNKS = chunks#赋给全局变量RAG_CHUNKS,RAG_VECTORS
+                RAG_VECTORS = cache_vectors
+                RAG_INITIALIZED = True
+                print(f"[RAG] 从缓存加载向量，共 {len(chunks)} 块")#打印日志
+                return#直接结束，不调智谱。
+        except Exception as e:
+            print(f"[RAG] 读取缓存失败，将重新计算向量: {e}")
+
+    # 缓存没命中或不匹配，重新计算
+    print(f"[RAG] 正在计算 {len(chunks)} 个片段的向量...")
+    vectors = [get_zhipu_embedding(c) for c in chunks]#对每个片段调用智谱Embedding，算出向量列表。
+
+    RAG_CHUNKS = chunks
+    RAG_VECTORS = vectors
+    RAG_INITIALIZED = True
+
+    # 写入缓存
+    try:
+        with open(RAG_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(
+                {"chunks": chunks, "vectors": vectors},
+                f,
+                ensure_ascii=False
+            )#把片段和向量存成JSON文件，ensure_ascii=False让中文正常写进去，不变成\uXXX。
+        print(f"[RAG] 向量已缓存到 {RAG_CACHE_PATH}")
+    except Exception as e:
+        print(f"[RAG] 写入缓存失败（不影响运行）: {e}")#写缓存失败只打印日志，不影响问答功能。
 
 
 def get_zhipu_embedding(text: str):
@@ -380,42 +477,20 @@ def get_zhipu_embedding(text: str):
     resp = RAG_SESSION.post(url, headers=headers, json=payload, timeout=60)
     if resp.status_code != 200:
         raise RuntimeError(f"智谱Embedding失败: {resp.status_code} {resp.text[:200]}")
-    return resp.json()["data"][0]["embedding"]
+    return resp.json()["data"][0]["embedding"]#取返回的JSON的第一条结果的向量列表
 
 
 def cosine_sim(a, b):
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = math.sqrt(sum(x * x for x in a))
+    dot = sum(x * y for x, y in zip(a, b))#zip(a, b)：把两个向量同位置元素配对。
+    norm_a = math.sqrt(sum(x * x for x in a))#sum(x * y for x, y in zip(a, b))：对应元素相乘后求和，也就是点积。norm_a / norm_b：各自向量的长度（平方和开根号）。
     norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0 or norm_b == 0:
+    if norm_a == 0 or norm_b == 0:#防除零：如果哪个向量是全 0（异常情况），直接返回 0，避免程序崩。
         return 0.0
-    return dot / (norm_a * norm_b)
+    return dot / (norm_a * norm_b)#dot / (norm_a * norm_b)：点积除以两向量长度乘积，得到余弦值。
 
-
-def init_rag_kb():
-    global RAG_CHUNKS, RAG_VECTORS, RAG_INITIALIZED
-    if RAG_INITIALIZED:
-        return
-
-    if not ZHIPU_API_KEY:
-        raise RuntimeError("没读到 ZHIPU_API_KEY，请检查 .env")
-
-    # 上下文增强分块：每一行片段都前置商品标题，防止主语丢失
-    chunks = []
-    for doc in RAG_DOCS:
-        lines = [ln.strip() for ln in doc.strip().splitlines() if ln.strip()]
-        title = lines[0]  # 例如：商品：便携式榨汁机
-        for ln in lines[1:]:
-            chunks.append(f"{title}\n{ln}")
-
-    RAG_CHUNKS = chunks
-    RAG_VECTORS = [get_zhipu_embedding(c) for c in RAG_CHUNKS]
-    RAG_INITIALIZED = True
-
-
-class RagRequest(BaseModel):
+class RagRequest(BaseModel):#创建一个请求体模版 前端调 /rag/ask 时，必须传一个 question 字段，且必须是字符串。
     question: str
-
+    session_id: str = "default"
 
 @app.post("/rag/ask")
 def rag_ask(req: RagRequest):
@@ -425,51 +500,54 @@ def rag_ask(req: RagRequest):
         raise HTTPException(status_code=500, detail=f"初始化知识库失败: {e}")
 
     question = req.question.strip()
+    session_id = (req.session_id or "default").strip()
     if not question:
         raise HTTPException(status_code=400, detail="问题不能为空")
 
-    # 1. 问题向量化
+    # 1. 取该会话历史，做查询改写
+    history = get_rag_history(session_id, limit=6)
+    search_query = rewrite_rag_query(question, history)
+
+    # 2. 先保存用户原始问题
+    save_rag_message(session_id, "user", question)
+
+    # 3. 用改写后的问题去向量化
     try:
-        q_vec = get_zhipu_embedding(question)
+        q_vec = get_zhipu_embedding(search_query)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"问题向量化失败: {e}")
 
-    # 2. 余弦相似度 + 双重阈值过滤
+    # 4. 余弦相似度 + 双重阈值
     scored = [(i, cosine_sim(q_vec, v)) for i, v in enumerate(RAG_VECTORS)]
     scored.sort(key=lambda x: x[1], reverse=True)
 
-    if not scored:
-        return {"status": "success", "answer": "资料中没有提到。", "sources": []}
-
-    best_score = scored[0][1]
-    min_score = 0.35
-    relative_ratio = 0.88
-
-    if best_score < min_score:
-        return {"status": "success", "answer": "资料中没有提到。", "sources": []}
-
-    cutoff = max(min_score, best_score * relative_ratio)
-    top = [(i, s) for i, s in scored if s >= cutoff][:3]
-
-    if not top:
-        return {"status": "success", "answer": "资料中没有提到。", "sources": []}
-
-    # 3. 拼接上下文
-    context_parts = []
+    answer = "资料中没有提到。"
     sources = []
-    for idx, score in top:
-        context_parts.append(
-            f"[来源 {idx} | 相似度 {score:.4f}]\n{RAG_CHUNKS[idx]}"
-        )
-        sources.append({
-            "source_id": idx,
-            "score": round(float(score), 4),
-            "preview": RAG_CHUNKS[idx][:80].replace("\n", " ")
-        })
 
-    context = "\n\n".join(context_parts)
+    if scored:
+        best_score = scored[0][1]
+        min_score = 0.35
+        relative_ratio = 0.88
 
-    prompt = f"""你是一个严谨的电商客服助手。
+        if best_score >= min_score:
+            cutoff = max(min_score, best_score * relative_ratio)
+            top = [(i, s) for i, s in scored if s >= cutoff][:3]
+
+            if top:
+                context_parts = []
+                for idx, score in top:
+                    context_parts.append(
+                        f"[来源 {idx} | 相似度 {score:.4f}]\n{RAG_CHUNKS[idx]}"
+                    )
+                    sources.append({
+                        "source_id": idx,
+                        "score": round(float(score), 4),
+                        "preview": RAG_CHUNKS[idx][:80].replace("\n", " ")
+                    })
+
+                context = "\n\n".join(context_parts)
+
+                prompt = f"""你是一个严谨的电商客服助手。
 请只根据下面提供的商品资料回答用户问题。
 如果资料中没有相关信息，请直接说“资料中没有提到”，不要编造。
 只标注你实际引用到的来源编号，不要罗列所有候选来源，例如：[来源: 2]
@@ -479,10 +557,118 @@ def rag_ask(req: RagRequest):
 {context}
 
 【用户问题】
+{search_query}
+"""
+
+                try:
+                    resp = RAG_SESSION.post(
+                        "https://api.deepseek.com/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                            "Content-Type": "application/json"
+                        },
+                        json={
+                            "model": "deepseek-chat",
+                            "messages": [{"role": "user", "content": prompt}],#messages 里把拼接好的 prompt 作为用户消息发过去。
+                            "temperature": 0
+                        },
+                        timeout=120
+                    )
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"DeepSeek失败: {resp.status_code} {resp.text[:200]}")
+                    data = resp.json()
+                    answer = data["choices"][0]["message"]["content"]#正常时取 choices[0].message.content 作为最终回答。
+                except Exception as e:
+                    raise HTTPException(status_code=500, detail=f"生成回答失败: {e}")
+
+    # 5. 保存助手回答
+    save_rag_message(session_id, "assistant", answer)
+
+    return {
+        "status": "success",
+        "answer": answer,
+        "rewritten_question": search_query,
+        "sources": sources
+    }#sources 转成 Pandas DataFrame，展示来源编号、相似度、片段预览。
+@app.post("/rag/reload")#新增一个post接口，供前端“重建知识库”按钮调用。
+def rag_reload():
+    """强制重新读取 knowledge/*.txt 并重新计算向量"""
+    try:
+        init_rag_kb(force_reload=True)#强制重读txt、重新算向量、重写缓存，不走缓存。
+        return {
+            "status": "success",
+            "chunk_count": len(RAG_CHUNKS)#成功返回状态和当前片段数量chunk_count。
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"重建知识库失败: {e}")#出错捕获异常，返回500和具体错误信息。
+
+# ================= 7. 多轮 RAG 会话记忆与查询改写 =================
+def init_rag_chat_db():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS rag_chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+init_rag_chat_db()
+
+
+def get_rag_history(session_id: str, limit: int = 6):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT role, content, created_at FROM rag_chat_history "
+        "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+        (session_id, limit)
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return list(reversed(rows))
+
+
+def save_rag_message(session_id: str, role: str, content: str):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cursor.execute(
+        "INSERT INTO rag_chat_history (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+        (session_id, role, content, now)
+    )
+    conn.commit()
+    conn.close()
+
+
+def rewrite_rag_query(question: str, history: list):
+    if not history:
+        return question
+
+    history_text = "\n".join(
+        f"{'用户' if h['role'] == 'user' else '助手'}：{h['content'][:200]}"
+        for h in history[-4:]
+    )
+
+    prompt = f"""请根据下面的对话历史，把用户最新问题改写成一句独立、完整、不依赖上下文的问题。
+要求：
+1. 保留对话历史中的商品名称和关键条件；
+2. 不要回答问题，只输出改写后的问题；
+3. 如果最新问题本身已经完整，也可以原样返回。
+
+【对话历史】
+{history_text}
+
+【用户最新问题】
 {question}
 """
 
-    # 4. 调 DeepSeek 生成回答（直接用 requests，不依赖 langchain）
     try:
         resp = RAG_SESSION.post(
             "https://api.deepseek.com/chat/completions",
@@ -492,22 +678,36 @@ def rag_ask(req: RagRequest):
             },
             json={
                 "model": "deepseek-chat",
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
+                "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0
             },
-            timeout=120
+            timeout=60
         )
-        if resp.status_code != 200:
-            raise RuntimeError(f"DeepSeek失败: {resp.status_code} {resp.text[:200]}")
-        data = resp.json()
-        answer = data["choices"][0]["message"]["content"]
+        if resp.status_code == 200:
+            rewritten = resp.json()["choices"][0]["message"]["content"].strip()
+            if rewritten:
+                return rewritten
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"生成回答失败: {e}")
+        print(f"[RAG] 查询改写失败，使用原问题: {e}")
 
-    return {
-        "status": "success",
-        "answer": answer,
-        "sources": sources
-    }
+    return question
+
+
+class RagClearRequest(BaseModel):
+    session_id: str = "default"
+
+
+@app.get("/rag/history")
+def rag_history(session_id: str = "default"):
+    history = get_rag_history(session_id, limit=20)
+    return {"status": "success", "history": history}
+
+
+@app.post("/rag/clear")
+def rag_clear(req: RagClearRequest):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM rag_chat_history WHERE session_id = ?", (req.session_id,))
+    conn.commit()
+    conn.close()
+    return {"status": "success"}

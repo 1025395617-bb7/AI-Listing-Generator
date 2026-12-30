@@ -178,10 +178,45 @@ with tab5:
                 st.error(f"查询失败，状态码：{response.status_code}")
         except Exception as e:
             st.error(f"连接后端失败：{e}")
- # ----------------- 6. 知识库问答 (RAG) -----------------
+# ----------------- 6. 知识库问答 (RAG) 多轮版 -----------------
 with tab6:
     st.subheader("📚 跨境电商知识库问答 (RAG)")
-    st.write("基于真实 Embedding 检索 + 相似度阈值拒答 + 大模型基于资料回答。")
+    st.write("外部 knowledge/*.txt + 真实 Embedding + 阈值拒答 + 多轮查询改写。")
+
+    rag_session_id = st.text_input(
+        "会话 ID（不同 ID 记忆互相隔离）",
+        value="web_user_001",
+        key="rag_session_id"
+    )
+
+    col_a, col_b, col_c = st.columns([1.2, 1.2, 2])
+    with col_a:
+        if st.button("♻️ 重建知识库"):
+            try:
+                resp = requests.post("http://127.0.0.1:8000/rag/reload", timeout=120)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    st.success(f"知识库已重建，共 {data.get('chunk_count', 0)} 个片段")
+                else:
+                    st.error(f"重建失败：{resp.status_code}")
+                    st.json(resp.json())
+            except Exception as e:
+                st.error(f"连接后端失败：{e}")
+
+    with col_c:
+        if st.button("🧹 清空当前会话"):
+            try:
+                resp = requests.post(
+                    "http://127.0.0.1:8000/rag/clear",
+                    json={"session_id": rag_session_id},
+                    timeout=30
+                )
+                if resp.status_code == 200:
+                    st.success("当前会话已清空")
+                else:
+                    st.error(f"清空失败：{resp.status_code}")
+            except Exception as e:
+                st.error(f"连接后端失败：{e}")
 
     rag_question = st.text_input(
         "请输入你的问题：",
@@ -193,17 +228,24 @@ with tab6:
         if not rag_question.strip():
             st.warning("问题不能为空哦！")
         else:
-            with st.spinner("正在检索知识库并生成回答..."):
+            with st.spinner("正在改写问题、检索知识库并生成回答..."):
                 try:
                     resp = requests.post(
                         "http://127.0.0.1:8000/rag/ask",
-                        json={"question": rag_question},
+                        json={
+                            "question": rag_question,
+                            "session_id": rag_session_id
+                        },
                         timeout=120
                     )
                     if resp.status_code == 200:
                         data = resp.json()
+                        rewritten = data.get("rewritten_question", "")
                         answer = data.get("answer", "")
                         sources = data.get("sources", [])
+
+                        if rewritten and rewritten != rag_question:
+                            st.info(f"🔍 已结合上下文改写为：{rewritten}")
 
                         if answer.strip() == "资料中没有提到。":
                             st.warning(answer)
@@ -219,3 +261,27 @@ with tab6:
                         st.json(resp.json())
                 except Exception as e:
                     st.error(f"连接后端失败：{e}")
+
+    st.divider()
+    st.write("💬 当前会话历史：")
+
+    try:
+        hist_resp = requests.get(
+            "http://127.0.0.1:8000/rag/history",
+            params={"session_id": rag_session_id},
+            timeout=30
+        )
+        if hist_resp.status_code == 200:
+            history = hist_resp.json().get("history", [])
+            if history:
+                for msg in history:
+                    if msg["role"] == "user":
+                        st.markdown(f"**🧑 你：** {msg['content']}")
+                    else:
+                        st.markdown(f"**🤖 助手：** {msg['content']}")
+            else:
+                st.caption("当前会话还没有历史记录。")
+        else:
+            st.caption(f"读取历史失败：{hist_resp.status_code}")
+    except Exception as e:
+        st.caption(f"连接后端失败：{e}")
