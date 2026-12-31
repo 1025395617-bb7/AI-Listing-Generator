@@ -145,7 +145,7 @@ def generate_listing(req: ListingRequest):
 @app.get("/history")
 def get_history():
     """查询最近 20 条生成记录"""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)#建立sqlite3与DB_PATH的连接
     conn.row_factory = sqlite3.Row  # 让返回的数据像字典一样好取
     cursor = conn.cursor()
     cursor.execute(
@@ -490,7 +490,7 @@ def cosine_sim(a, b):
 
 class RagRequest(BaseModel):#创建一个请求体模版 前端调 /rag/ask 时，必须传一个 question 字段，且必须是字符串。
     question: str
-    session_id: str = "default"
+    session_id: str = "default"#这次对话属于哪个“聊天窗口/客户”= "default"如果前端没传，默认用"default"，保证老代码不出错。
 
 @app.post("/rag/ask")
 def rag_ask(req: RagRequest):
@@ -506,7 +506,7 @@ def rag_ask(req: RagRequest):
 
     # 1. 取该会话历史，做查询改写
     history = get_rag_history(session_id, limit=6)
-    search_query = rewrite_rag_query(question, history)
+    search_query = rewrite_rag_query(question, history)#question：用户原话，比如“它怎么清洗？”。history：最近 6 条对话。search_query：改写后的查询，比如“便携式榨汁机怎么清洗？”。
 
     # 2. 先保存用户原始问题
     save_rag_message(session_id, "user", question)
@@ -558,7 +558,7 @@ def rag_ask(req: RagRequest):
 
 【用户问题】
 {search_query}
-"""
+"""#Prompt 里的用户问题也用改写后的，模型看到的是完整问题，就不会再因为缺主语而拒答。
 
                 try:
                     resp = RAG_SESSION.post(
@@ -582,14 +582,14 @@ def rag_ask(req: RagRequest):
                     raise HTTPException(status_code=500, detail=f"生成回答失败: {e}")
 
     # 5. 保存助手回答
-    save_rag_message(session_id, "assistant", answer)
+    save_rag_message(session_id, "assistant", answer)#不管回答是正常内容还是“资料中没有提到。”，都存进历史，下一轮改写时能看到。
 
     return {
         "status": "success",
         "answer": answer,
         "rewritten_question": search_query,
         "sources": sources
-    }#sources 转成 Pandas DataFrame，展示来源编号、相似度、片段预览。
+    }#sources 转成 Pandas DataFrame，展示来源编号、相似度、片段预览。前端可以对比原问题和改写后的问题，决定要不要显示“已结合上下文改写为：xxx”。
 @app.post("/rag/reload")#新增一个post接口，供前端“重建知识库”按钮调用。
 def rag_reload():
     """强制重新读取 knowledge/*.txt 并重新计算向量"""
@@ -604,7 +604,7 @@ def rag_reload():
 
 # ================= 7. 多轮 RAG 会话记忆与查询改写 =================
 def init_rag_chat_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)#打开同一个history.db数据库。
     cursor = conn.cursor()
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS rag_chat_history (
@@ -614,48 +614,48 @@ def init_rag_chat_db():
             content TEXT NOT NULL,
             created_at TEXT NOT NULL
         )
-    """)
+    """)#CREATE TABLE IF NOT EXISTS rag_chat_history：如果没有这张表就创建。session_id：属于哪个会话。role：谁说的，"user" 代表用户，"assistant" 代表 AI。content：聊天文字。created_at：时间。建完表后调用一次 init_rag_chat_db()，保证服务启动时表一定存在。
     conn.commit()
     conn.close()
 
 init_rag_chat_db()
 
 
-def get_rag_history(session_id: str, limit: int = 6):
+def get_rag_history(session_id: str, limit: int = 6):#limit=6：最多只带最近 6 条（约 3 轮问答），既能保留上下文，又不会让 Prompt 太长、太贵。
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute(
         "SELECT role, content, created_at FROM rag_chat_history "
-        "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+        "WHERE session_id = ? ORDER BY id DESC LIMIT ?",#1. WHERE session_id = ?：只查当前这个会话的聊天记录。2. ORDER BY id DESC LIMIT ?：按时间倒序取最近 6 条。
         (session_id, limit)
     )
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
-    return list(reversed(rows))
+    return list(reversed(rows))#3. list(reversed(rows))：取出来后再倒回来，变回正常的“从旧到新”顺序，方便大模型按时间理解对话。
 
-
-def save_rag_message(session_id: str, role: str, content: str):
+#往 rag_chat_history 表插一条记录。
+def save_rag_message(session_id: str, role: str, content: str):#用户问的话：save_rag_message(session_id, "user", 问题)；AI 回答的话：save_rag_message(session_id, "assistant", 答案)
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute(
-        "INSERT INTO rag_chat_history (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO rag_chat_history (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",#用 ? 占位符防 SQL 注入。
         (session_id, role, content, now)
     )
-    conn.commit()
+    conn.commit()#真正写入数据库。
     conn.close()
 
 
 def rewrite_rag_query(question: str, history: list):
     if not history:
-        return question
+        return question#如果这个会话还没有历史记录，不需要改写，直接返回原问题。
 
     history_text = "\n".join(
-        f"{'用户' if h['role'] == 'user' else '助手'}：{h['content'][:200]}"
-        for h in history[-4:]
+        f"{'用户' if h['role'] == 'user' else '助手'}：{h['content'][:200]}"#每条只取前 200 个字符，防止 Prompt 太长。
+        for h in history[-4:]#history[-4:]：只拿最近 4 条历史。
     )
-
+#让 DeepSeek 当“翻译官”，把“它怎么清洗？”这种有代词的问题，结合历史改写成“便携式榨汁机怎么清洗？”。
     prompt = f"""请根据下面的对话历史，把用户最新问题改写成一句独立、完整、不依赖上下文的问题。
 要求：
 1. 保留对话历史中的商品名称和关键条件；
@@ -690,7 +690,7 @@ def rewrite_rag_query(question: str, history: list):
     except Exception as e:
         print(f"[RAG] 查询改写失败，使用原问题: {e}")
 
-    return question
+    return question#正常返回改写后的问题，如果网络报错、余额不足、返回为空，就回退用原问题，不让整个问答崩掉。这是很关键的容错设计。
 
 
 class RagClearRequest(BaseModel):
@@ -699,10 +699,10 @@ class RagClearRequest(BaseModel):
 
 @app.get("/rag/history")
 def rag_history(session_id: str = "default"):
-    history = get_rag_history(session_id, limit=20)
+    history = get_rag_history(session_id, limit=20)#前端传 ?session_id=xxx 就能拿到这个会话最近 20 条历史，用来在页面底部展示聊天记录。
     return {"status": "success", "history": history}
 
-
+#把当前 session_id 的所有历史删掉，相当于“清空聊天记录”。
 @app.post("/rag/clear")
 def rag_clear(req: RagClearRequest):
     conn = sqlite3.connect(DB_PATH)
